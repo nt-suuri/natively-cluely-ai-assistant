@@ -14,10 +14,35 @@ const NativeModule: any = loadNativeModule();
 // Without the native module on Windows, Chromium captures instead (renderer
 // fallback, electron/audio/fallback/fallbackPolicy.ts): the stand-in class has
 // the native surface, so everything below is unchanged.
-const RustMicCapture: any = rendererCaptureFallbackActive(!!NativeModule?.MicrophoneCapture)
+const PolicyMicCapture: any = rendererCaptureFallbackActive(!!NativeModule?.MicrophoneCapture)
     ? (console.warn('[MicrophoneCapture] Native audio module unavailable: using the Chromium capture fallback.'),
        require('./fallback/rendererCaptureMonitor').RendererMicCapture)
     : NativeModule?.MicrophoneCapture;
+// The helper stands in for the native class only, never for a forced fallback.
+const RustMicCapture: any = PolicyMicCapture === NativeModule?.MicrophoneCapture
+    ? helperMicCapture() ?? PolicyMicCapture
+    : PolicyMicCapture;
+
+// macOS: record through the Swift helper's AVAudioEngine default input
+// (fallback/helperMicOpener.ts says why) when the helper is built.
+// NATIVELY_NATIVE_MIC=1 keeps the native cpal capture. Anything unresolvable
+// (no helper, no Electron app under plain-Node tests) keeps it too.
+function helperMicCapture(): any {
+    if (process.platform !== 'darwin' || process.env.NATIVELY_NATIVE_MIC === '1') return null;
+    try {
+        const helper = require('./AppleSpeechSTT').appleSpeechExecutablePath();
+        if (!require('fs').existsSync(helper)) return null;
+        const { RendererMicCapture } = require('./fallback/rendererCaptureMonitor');
+        const { helperMicOpener } = require('./fallback/helperMicOpener');
+        console.log(`[MicrophoneCapture] Using the AVAudioEngine helper for the microphone: ${helper}`);
+        return class HelperMicCapture extends RendererMicCapture {
+            constructor(deviceId?: string | null) { super(deviceId, helperMicOpener(helper)); }
+            getActiveBackend(): string { return 'avaudioengine-helper'; }
+        };
+    } catch {
+        return null;
+    }
+}
 
 export class MicrophoneCapture extends EventEmitter {
     private monitor: any = null;

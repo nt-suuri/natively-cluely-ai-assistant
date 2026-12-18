@@ -10,6 +10,48 @@ func emit(_ value: [String: Any]) {
     line += "\n"
     FileHandle.standardOutput.write(Data(line.utf8))
 }
+/// `--capture-mic`: the default microphone as raw 16 kHz mono Int16 PCM on
+/// stdout, status as JSON lines on stderr. AVAudioEngine's *default* input is
+/// used on purpose: on some macOS 26 Macs, opening an input device by ID
+/// (cpal, Chromium, ffmpeg) waits in coreaudiod forever, while the default
+/// path starts normally (electron/audio/fallback/helperMicOpener.ts).
+/// Exits when stdin closes, so the helper never outlives Natively.
+func captureMic() -> Never {
+    func status(_ value: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: value) else { return }
+        FileHandle.standardError.write(data + Data("\n".utf8))
+    }
+    let engine = AVAudioEngine()
+    let input = engine.inputNode
+    let source = input.outputFormat(forBus: 0)
+    guard source.sampleRate > 0,
+          let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+          let converter = AVAudioConverter(from: source, to: target) else {
+        status(["type":"error", "message":"No default microphone"]); exit(1)
+    }
+    input.installTap(onBus: 0, bufferSize: 4096, format: source) { buffer, _ in
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / source.sampleRate) + 32
+        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        var fed = false
+        converter.convert(to: out, error: nil) { _, inputStatus in
+            if fed { inputStatus.pointee = .noDataNow; return nil }
+            fed = true
+            inputStatus.pointee = .haveData
+            return buffer
+        }
+        if out.frameLength > 0, let samples = out.int16ChannelData {
+            FileHandle.standardOutput.write(Data(bytes: samples[0], count: Int(out.frameLength) * 2))
+        }
+    }
+    do { try engine.start() } catch {
+        status(["type":"error", "message":"Microphone start failed: \(error.localizedDescription)"]); exit(1)
+    }
+    status(["type":"started", "nativeRate":Int(source.sampleRate), "channels":Int(source.channelCount)])
+    _ = FileHandle.standardInput.readDataToEndOfFile()
+    engine.stop()
+    exit(0)
+}
+
 struct BridgeError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -112,6 +154,7 @@ func flushConverter(
             catch { emit(["type":"error", "message":error.localizedDescription]); exit(1) }
             return
         }
+        if CommandLine.arguments.contains("--capture-mic") { captureMic() }
         do { try await run() }
         catch { emit(["type":"error", "message":error.localizedDescription]); exit(1) }
     }
